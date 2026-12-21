@@ -1,0 +1,983 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inside the Corn VR</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ============ Tuning ============
+const GIFT_BONES = 5;
+const GIFT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const UPGRADE_COST = 10;
+const UPGRADE_HP = 10;
+const WEAK_BONES = 5;
+const BOSS_BONES_SOLO = 500;
+const BOSS_BONES_SHARED = 250;      // multiplayer only
+const BOSS_HP = 2000;
+const BOSS_DMG = 20;
+const GRINDER_IN = 4;               // bones fed per payout
+const GRINDER_OUT = 3;              // bones paid out per GRINDER_IN fed
+const SAFE_R = 12;                  // starting zone: dinos cannot enter
+const FIELD_R = 40;                 // grassy field edge
+
+// ============ Renderer / scene ============
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+const BASE_BG = new THREE.Color(0x9ec9e8);
+scene.background = BASE_BG.clone();
+scene.fog = new THREE.Fog(0x9ec9e8, 30, 70);
+
+const rig = new THREE.Group();
+scene.add(rig);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 200);
+rig.add(camera);
+const SPAWN = new THREE.Vector3(0, 0, 0);
+rig.position.copy(SPAWN);
+
+scene.add(new THREE.HemisphereLight(0xfff3d0, 0x4a6a2a, 1.3));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(8, 16, 6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, far: 60 });
+scene.add(sun);
+
+// ============ Helpers ============
+function canvasTex(w, h, draw, repeatX = 1, repeatY = 1) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeatX, repeatY);
+  return t;
+}
+function wrapLines(g, text, maxW) {
+  const out = [];
+  for (const para of text.split('\n')) {
+    let line = '';
+    for (const w of para.split(' ')) {
+      const test = line ? line + ' ' + w : w;
+      if (g.measureText(test).width > maxW) { out.push(line); line = w; }
+      else line = test;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+// Dinosaur skin: scaly pattern
+const scalesTex = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#d8d8d8'; g.fillRect(0, 0, w, h);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = 150 + Math.floor(Math.random() * 90);
+    g.fillStyle = `rgb(${v},${v},${v})`;
+    g.beginPath(); g.arc(x * 16 + 8 + (y % 2) * 8, y * 16 + 8, 7, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = 'rgba(0,0,0,0.35)'; g.lineWidth = 1.5; g.stroke();
+  }
+}, 3, 3);
+
+// ============ Grass field ============
+const grassTex = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#4c8f2c'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 1400; i++) {
+    g.strokeStyle = Math.random() < 0.5 ? '#4a8a2c' : '#78b04a';
+    g.lineWidth = 2;
+    const x = Math.random() * w, y = Math.random() * h;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (Math.random() - 0.5) * 6, y - 6 - Math.random() * 6); g.stroke();
+  }
+}, 20, 20);
+const grass = new THREE.Mesh(new THREE.CircleGeometry(FIELD_R, 64),
+  new THREE.MeshStandardMaterial({ map: grassTex, roughness: 1.0 }));
+grass.rotation.x = -Math.PI / 2;
+grass.receiveShadow = true;
+scene.add(grass);
+
+// Safe-zone ring on the grass
+const safeRing = new THREE.Mesh(new THREE.RingGeometry(SAFE_R - 0.15, SAFE_R, 64),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, side: THREE.DoubleSide }));
+safeRing.rotation.x = -Math.PI / 2;
+safeRing.position.y = 0.02;
+scene.add(safeRing);
+
+// ============ The corn cob (spawn) ============
+// Cylinder open at the top and along one side. The gap faces +z so you walk out to the grass.
+const COB_R = 2.6, COB_H = 9;
+const cobTex = canvasTex(512, 256, (g, w, h) => {
+  g.fillStyle = '#e8c547'; g.fillRect(0, 0, w, h);
+  for (let row = 0; row < 24; row++) for (let col = 0; col < 32; col++) {
+    const x = col * (w / 32) + (row % 2) * (w / 64), y = row * (h / 24);
+    g.fillStyle = (row + col) % 2 ? '#f5d65f' : '#e0b93a';
+    g.beginPath(); g.ellipse(x + 8, y + 8, 7, 9, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = 'rgba(255,255,220,0.5)';
+    g.beginPath(); g.ellipse(x + 6, y + 5, 2.5, 3, 0, 0, Math.PI * 2); g.fill();
+  }
+}, 2, 1);
+// Bump map: kernels bulge out, gaps between them sit lower
+const cobBumpTex = canvasTex(512, 256, (g, w, h) => {
+  g.fillStyle = '#202020'; g.fillRect(0, 0, w, h);
+  for (let row = 0; row < 24; row++) for (let col = 0; col < 32; col++) {
+    const x = col * (w / 32) + (row % 2) * (w / 64), y = row * (h / 24);
+    const grad = g.createRadialGradient(x + 8, y + 8, 1, x + 8, y + 8, 9);
+    grad.addColorStop(0, '#ffffff'); grad.addColorStop(1, '#505050');
+    g.fillStyle = grad;
+    g.beginPath(); g.ellipse(x + 8, y + 8, 7, 9, 0, 0, Math.PI * 2); g.fill();
+  }
+}, 2, 1);
+const cobMat = new THREE.MeshStandardMaterial({
+  map: cobTex, bumpMap: cobBumpTex, bumpScale: 3,
+  side: THREE.DoubleSide, roughness: 0.75, metalness: 0,
+});
+const cob = new THREE.Mesh(
+  new THREE.CylinderGeometry(COB_R, COB_R, COB_H, 40, 1, true, 0, Math.PI * 2 - 1.1),
+  cobMat);
+cob.position.y = COB_H / 2;
+cob.castShadow = true;
+cob.receiveShadow = true;
+scene.add(cob);
+
+// Cob floor
+const cobFloorTex = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#e8c547'; g.fillRect(0, 0, w, h);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    g.fillStyle = (x + y) % 2 ? '#f5d65f' : '#e0b93a';
+    g.beginPath(); g.ellipse(x * 16 + 8, y * 16 + 8, 6, 8, 0, 0, Math.PI * 2); g.fill();
+  }
+}, 2, 2);
+const cobFloor = new THREE.Mesh(new THREE.CircleGeometry(COB_R, 40),
+  new THREE.MeshStandardMaterial({ map: cobFloorTex, roughness: 0.8 }));
+cobFloor.rotation.x = -Math.PI / 2;
+cobFloor.position.y = 0.01;
+scene.add(cobFloor);
+
+const cobBase = new THREE.Mesh(new THREE.TorusGeometry(COB_R, 0.12, 8, 48),
+  new THREE.MeshStandardMaterial({ color: 0x8a6a1e, roughness: 0.9 }));
+cobBase.rotation.x = Math.PI / 2;
+cobBase.position.y = 0.05;
+scene.add(cobBase);
+
+// Carpet at the spawn point with the peace symbol in the middle
+const rugTex = canvasTex(512, 512, (g, w, h) => {
+  const cx = w / 2, cy = h / 2;
+  g.fillStyle = '#7a1f1f'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#d4a017'; g.lineWidth = 18; g.strokeRect(20, 20, w - 40, h - 40);
+  g.strokeStyle = '#ffffff'; g.lineWidth = 22; g.lineCap = 'round';
+  g.beginPath(); g.arc(cx, cy, 95, 0, Math.PI * 2); g.stroke();
+  g.beginPath();
+  g.moveTo(cx, cy); g.lineTo(cx, cy + 95);
+  g.moveTo(cx, cy); g.lineTo(cx + Math.cos(-Math.PI / 6) * 95, cy + Math.sin(-Math.PI / 6) * 95);
+  g.moveTo(cx, cy); g.lineTo(cx + Math.cos(-5 * Math.PI / 6) * 95, cy + Math.sin(-5 * Math.PI / 6) * 95);
+  g.stroke();
+});
+const rug = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.4),
+  new THREE.MeshStandardMaterial({ map: rugTex, roughness: 0.95 }));
+rug.rotation.x = -Math.PI / 2;
+rug.position.y = 0.02;
+rug.receiveShadow = true;
+scene.add(rug);
+
+// Peeled husk leaves hanging from the opening
+const huskMat = new THREE.MeshStandardMaterial({ color: 0x6aa23d, side: THREE.DoubleSide, roughness: 0.9 });
+for (const side of [-1, 1]) {
+  const leaf = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 6), huskMat);
+  leaf.position.set(side * 2.2, 3, COB_R * 0.9);
+  leaf.rotation.set(0.15, side * 0.9, side * -0.3);
+  scene.add(leaf);
+}
+// Silk strands at the top of the opening
+const silkMat = new THREE.MeshStandardMaterial({ color: 0xb08050 });
+for (let i = 0; i < 6; i++) {
+  const silk = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1.2, 6), silkMat);
+  silk.position.set((i - 2.5) * 0.4, COB_H + 0.2, COB_R * 0.6);
+  silk.rotation.x = 0.4;
+  scene.add(silk);
+}
+
+// Kernels scattered on the grass
+const kernelMat = new THREE.MeshStandardMaterial({ color: 0xffd21f, roughness: 0.5 });
+const kernelGeo = new THREE.SphereGeometry(0.12, 8, 6);
+for (let i = 0; i < 60; i++) {
+  const a = Math.random() * Math.PI * 2, r = 16 + Math.random() * 20;
+  const k = new THREE.Mesh(kernelGeo, kernelMat);
+  k.position.set(Math.cos(a) * r, 0.12, Math.sin(a) * r);
+  k.scale.set(0.7, 1.2, 0.7);
+  scene.add(k);
+}
+
+// ============ Stations ============
+function makePedestal(x, z, colorHex) {
+  const g = new THREE.Group();
+  g.position.set(x, 0, z);
+  const p = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.7, 1.0, 24),
+    new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.6 }));
+  p.position.y = 0.5;
+  g.add(p);
+  scene.add(g);
+  return g;
+}
+
+// Color station
+const colorStation = makePedestal(-4, -3, 0xb8a060);
+const swatchColors = [0x3a7bff, 0x9b4dff, 0x4caf50, 0xff8c1a, 0xff5fa2, 0xeeeeee];
+const swatches = swatchColors.map((hex, i) => {
+  const a = (i / swatchColors.length) * Math.PI * 2;
+  const s = new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 12),
+    new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.3 }));
+  s.position.set(Math.cos(a) * 0.9, 1.3, Math.sin(a) * 0.9);
+  s.userData.color = hex;
+  colorStation.add(s);
+  return s;
+});
+
+// Upgrade box: 10 bones -> +10 max HP
+const upgradeBox = makePedestal(4, -3, 0x6d6d6d);
+const upgradeRing = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.08, 10, 24),
+  new THREE.MeshStandardMaterial({ color: 0xe0e0e0, emissive: 0x335577, emissiveIntensity: 0.5 }));
+upgradeRing.rotation.x = Math.PI / 2;
+upgradeRing.position.y = 1.2;
+upgradeBox.add(upgradeRing);
+
+// Daily gift box
+const giftBox = makePedestal(5.5, 1, 0xc0392b);
+
+// Rulebook
+const rulebookStand = makePedestal(-5, 3, 0x5a3e1b);
+const rulebookMesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.06, 0.4),
+  new THREE.MeshStandardMaterial({ color: 0x8b1a1a }));
+rulebookMesh.position.y = 1.07;
+rulebookStand.add(rulebookMesh);
+
+// Grinder: throw bones into the hopper
+const GRINDER_POS = new THREE.Vector3(0, 0, -8);
+const grinder = new THREE.Group();
+grinder.position.copy(GRINDER_POS);
+scene.add(grinder);
+const grinderBody = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.6, 1.0),
+  new THREE.MeshStandardMaterial({ color: 0x7a7a7a, metalness: 0.4, roughness: 0.5 }));
+grinderBody.position.y = 0.8;
+grinder.add(grinderBody);
+const hopper = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.3, 0.4, 20),
+  new THREE.MeshStandardMaterial({ color: 0x3a3a3a }));
+hopper.position.y = 1.8;
+grinder.add(hopper);
+const HOPPER_WORLD = new THREE.Vector3(GRINDER_POS.x, 1.8, GRINDER_POS.z);
+let grinderFed = 0;
+
+// Sushi on the grass (drawn, not a stock photo)
+const sushiTex = canvasTex(256, 160, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = '#f7f4ec';
+  g.beginPath(); g.roundRect(20, 40, 216, 100, 40); g.fill();
+  g.fillStyle = '#f08a5d';
+  g.beginPath(); g.roundRect(20, 20, 216, 90, 40); g.fill();
+  g.strokeStyle = 'rgba(255,255,255,0.5)'; g.lineWidth = 3;
+  for (let i = 0; i < 5; i++) { g.beginPath(); g.moveTo(50 + i * 40, 30); g.lineTo(65 + i * 40, 100); g.stroke(); }
+  g.fillStyle = '#1e3a1e';
+  g.fillRect(110, 40, 36, 100);
+});
+const sushi = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.38),
+  new THREE.MeshStandardMaterial({ map: sushiTex, transparent: true, roughness: 0.6 }));
+sushi.rotation.x = -Math.PI / 2;
+sushi.position.set(2.5, 0.03, 4.5);
+scene.add(sushi);
+
+// ============ Rulebook (in-game panel) ============
+const RULES = [
+  'RULEBOOK',
+  '1. You must be 14 or older to play.',
+  '2. No griefing. Do not block, trap, or spam other players.',
+  '3. No hating. Do not attack people for who they are.',
+  '4. No cussing around minors.',
+  '5. Bones you are holding belong to you. Other players cannot take them.',
+  '6. Duplicating glitches are allowed, as long as they do not make the game lag for you or anyone else.',
+  '7. Players can only fight each other inside the single PvP arena.',
+  '8. Dinos can attack anyone outside the starting zone.',
+  '9. Do not use outside tools to gain an advantage.',
+  '',
+  'We love the piano.',
+];
+const rulesTex = canvasTex(512, 640, (g, w, h) => {
+  g.fillStyle = '#f7f1dc'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#2b1a0c';
+  let y = 56;
+  for (let i = 0; i < RULES.length; i++) {
+    g.font = i === 0 ? 'bold 40px sans-serif' : '24px sans-serif';
+    const lines = wrapLines(g, RULES[i], w - 60);
+    for (const ln of lines) { g.fillText(ln, 30, y); y += 34; }
+    y += 8;
+  }
+});
+const rulePanel = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 1.1),
+  new THREE.MeshBasicMaterial({ map: rulesTex, transparent: true }));
+rulePanel.position.set(0, 0, -1.1);
+rulePanel.visible = false;
+camera.add(rulePanel);
+let rulesOpen = false;
+
+// ============ Gilla-style avatar (mouth moves when you talk) ============
+function makeAvatar(color) {
+  const g = new THREE.Group();
+  const blue = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
+  const white = new THREE.MeshStandardMaterial({ color: 0xf5f5f5 });
+  const grey = new THREE.MeshStandardMaterial({ color: 0x9a9a9a });
+  const black = new THREE.MeshStandardMaterial({ color: 0x111111 });
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.35, 20, 14), blue);
+  body.scale.set(1, 1.3, 1); body.position.y = 1.0; g.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.38, 20, 14), blue);
+  head.position.y = 1.7; g.add(head);
+  const face = new THREE.Mesh(new THREE.SphereGeometry(0.3, 20, 14), white);
+  face.scale.set(1, 0.9, 0.7); face.position.set(0, 1.68, 0.2); g.add(face);
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), white);
+    eye.position.set(s * 0.14, 1.8, 0.33); g.add(eye);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), black);
+    pupil.position.set(s * 0.14, 1.8, 0.45); g.add(pupil);
+  }
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.2, 14, 10), grey);
+  belly.position.set(0, 1.0, 0.3); g.add(belly);
+  const mouth = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 10), black);
+  mouth.scale.set(1.3, 0.3, 0.6);
+  mouth.position.set(0, 1.55, 0.4);
+  g.add(mouth);
+  return { group: g, mouth };
+}
+const yourAvatar = makeAvatar(0x3a7bff);
+yourAvatar.group.position.set(-2.2, 0, 2);
+yourAvatar.group.lookAt(0, 1, 0);
+scene.add(yourAvatar.group);
+
+// Microphone for mouth movement (starts on first trigger press; needs permission)
+let analyser = null, micBuf = null, micOpen = 0;
+async function startMic() {
+  if (analyser) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ac = new AudioContext();
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 512;
+    src.connect(analyser);
+    micBuf = new Uint8Array(analyser.fftSize);
+  } catch (e) { /* no mic: mouth stays closed */ }
+}
+function updateMouth(dt) {
+  let level = 0;
+  if (analyser) {
+    analyser.getByteTimeDomainData(micBuf);
+    let sum = 0;
+    for (const v of micBuf) { const x = (v - 128) / 128; sum += x * x; }
+    level = Math.min(1, Math.sqrt(sum / micBuf.length) * 8);
+  }
+  micOpen += (level - micOpen) * Math.min(1, dt * 15);
+  yourAvatar.mouth.scale.y = 0.3 + micOpen * 1.4;
+}
+
+// ============ Player / hands / weapons ============
+const player = { hp: 30, maxHp: 30, bones: 0, color: new THREE.Color(0x3a7bff) };
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpC = new THREE.Vector3();
+
+function makeBone(length, sharp, color = 0xf2ead3) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, length, 8), mat));
+  const knobBottom = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), mat);
+  knobBottom.position.y = -length / 2;
+  g.add(knobBottom);
+  if (sharp) {
+    const point = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.12, 8), mat);
+    point.position.y = length / 2 + 0.06;
+    g.add(point);
+  } else {
+    const knobTop = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), mat);
+    knobTop.position.y = length / 2;
+    g.add(knobTop);
+  }
+  return g;
+}
+
+// Hand: palm plus exactly three fingers
+function makeHand(color) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.5 });
+  const palm = new THREE.Mesh(new THREE.SphereGeometry(0.07, 14, 10), mat);
+  palm.scale.set(1, 0.6, 1.3);
+  g.add(palm);
+  for (let i = -1; i <= 1; i++) {
+    const f = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.1, 8), mat);
+    f.position.set(i * 0.035, -0.02, -0.1);
+    f.rotation.x = -Math.PI / 2 + 0.3;
+    g.add(f);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.02, 8, 6), mat);
+    tip.position.set(i * 0.035, -0.02, -0.16);
+    g.add(tip);
+  }
+  return g;
+}
+
+// Your two leg bones, strapped to your back
+const backpack = new THREE.Group();
+camera.add(backpack);
+backpack.position.set(0, -0.25, 0.35);
+const legBonesOnBack = [0, 1].map(i => {
+  const b = makeBone(0.5, true);
+  b.position.set(i === 0 ? -0.08 : 0.08, 0.1, 0);
+  b.rotation.z = i === 0 ? 0.25 : -0.25;
+  backpack.add(b);
+  return b;
+});
+let backBones = 2;
+
+const ctrls = [0, 1].map(i => {
+  const c = renderer.xr.getController(i);
+  rig.add(c);
+  c.userData.hand = makeHand(player.color.getHex());
+  c.add(c.userData.hand);
+  c.userData.prev = new THREE.Vector3();
+  c.userData.vel = new THREE.Vector3();
+  c.userData.weapon = { damage: 1, mesh: null, isLeg: false };
+  c.userData.handedness = null;
+  c.addEventListener('connected', e => {
+    c.userData.handedness = e.data.handedness;
+    // The starter bone is stuck in your right arm. It can't be dropped.
+    if (e.data.handedness === 'right') equip(c, 3, makeBone(0.3, false), false);
+  });
+  c.addEventListener('selectstart', () => { startMic(); onSelect(c); });
+  c.addEventListener('squeezestart', () => onGrip(c));
+  return c;
+});
+
+function equip(c, damage, mesh, isLeg) {
+  const w = c.userData.weapon;
+  if (w.mesh) c.remove(w.mesh);
+  w.damage = damage;
+  w.mesh = mesh;
+  w.isLeg = isLeg;
+  mesh.position.set(0, 0.05, 0.08);
+  mesh.rotation.x = -Math.PI / 2;
+  c.add(mesh);
+}
+
+// Leg bone goes straight back to your back when you drop it (grip).
+function onGrip(c) {
+  const w = c.userData.weapon;
+  if (!w.isLeg) return;
+  c.remove(w.mesh);
+  w.mesh = null; w.isLeg = false; w.damage = 1;
+  legBonesOnBack[backBones].visible = true;
+  backBones++;
+  flashMsg('The leg bone went back on your back.', 2);
+}
+
+function setColor(hex) {
+  player.color.set(hex);
+  ctrls.forEach(c => c.userData.hand.traverse(o => { if (o.material) o.material.color.set(hex); }));
+  yourAvatar.group.traverse(o => { if (o.material && o.material.color && o.material !== yourAvatar.mouth.material) {} });
+  flashMsg('Color changed!');
+}
+
+// ============ Daily gift (free for everyone) ============
+const GIFT_KEY = 'corn_gift_last_claim';
+function giftReadyIn() {
+  try {
+    const last = Number(localStorage.getItem(GIFT_KEY) || 0);
+    return Math.max(0, last + GIFT_COOLDOWN_MS - Date.now());
+  } catch (e) { return 0; }
+}
+function claimGift() {
+  const wait = giftReadyIn();
+  if (wait > 0) {
+    flashMsg('Gift box opens again in ' + Math.ceil(wait / 3600000) + ' hour(s).', 3);
+    return;
+  }
+  player.bones += GIFT_BONES;
+  try { localStorage.setItem(GIFT_KEY, String(Date.now())); } catch (e) {}
+  flashMsg('Daily gift: +' + GIFT_BONES + ' bones!', 3);
+}
+
+// ============ Thrown bones ============
+const thrown = [];
+function throwBone(c) {
+  if (player.bones <= 0) { flashMsg('You have no bones to throw.', 2); return; }
+  player.bones -= 1;
+  const mesh = makeBone(0.3, false);
+  const p = c.getWorldPosition(new THREE.Vector3());
+  mesh.position.copy(p);
+  scene.add(mesh);
+  const vel = c.userData.vel.clone().multiplyScalar(1.2);
+  vel.y += 1.5;
+  thrown.push({ mesh, vel });
+}
+function updateThrown(dt) {
+  for (const t of [...thrown]) {
+    t.vel.y -= 9.8 * dt;
+    t.mesh.position.addScaledVector(t.vel, dt);
+    t.mesh.rotation.x += dt * 4;
+    if (t.mesh.position.distanceTo(HOPPER_WORLD) < 0.7) {
+      grinderFed++;
+      if (grinderFed % GRINDER_IN === 0) {
+        player.bones += GRINDER_OUT;
+        flashMsg('Grinder paid out ' + GRINDER_OUT + ' bones for ' + GRINDER_IN + ' fed.', 3);
+      } else {
+        flashMsg('Grinder took a bone (' + (grinderFed % GRINDER_IN) + '/' + GRINDER_IN + ').', 2);
+      }
+      scene.remove(t.mesh); thrown.splice(thrown.indexOf(t), 1);
+    } else if (t.mesh.position.y <= 0.05) {
+      // missed: the bone returns to you
+      player.bones += 1;
+      scene.remove(t.mesh); thrown.splice(thrown.indexOf(t), 1);
+    }
+  }
+}
+
+// ============ HUD ============
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 512; hudCanvas.height = 200;
+const hudCtx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.23),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true }));
+hud.position.set(0, -0.3, -1);
+camera.add(hud);
+
+let msg = '';
+let msgT = 0;
+const introQueue = [
+  'You wake up inside the corn. Your legs are broken.',
+  'You pulled them out. They are strapped to your back now.',
+  'Your arm bone is still stuck in your right arm. Grab a leg bone from your back with your left hand.',
+];
+function flashMsg(t, s = 2.5) { msg = t; msgT = s; }
+function queueIntro() {
+  let i = 0;
+  const next = () => {
+    if (i < introQueue.length) { flashMsg(introQueue[i++], 4); setTimeout(next, 4200); }
+    else flashMsg('Stay in the safe zone or fight. Throw bones into the grinder. Read the rulebook.', 6);
+  };
+  next();
+}
+queueIntro();
+let hurtFlash = 0;
+
+function drawHud() {
+  hudCtx.clearRect(0, 0, 512, 200);
+  hudCtx.fillStyle = 'rgba(0,0,0,0.5)'; hudCtx.fillRect(0, 0, 512, 200);
+  hudCtx.fillStyle = '#fff8d0'; hudCtx.font = 'bold 30px sans-serif';
+  hudCtx.fillText(`HP ${Math.max(0, Math.round(player.hp))} / ${player.maxHp}`, 16, 44);
+  hudCtx.fillText(`Bones ${player.bones}`, 300, 44);
+  let boss = null, bd = 99;
+  for (const d of dinos) if (d.isBoss && !d.dead) {
+    const dd = d.group.position.distanceTo(rig.position);
+    if (dd < bd) { bd = dd; boss = d; }
+  }
+  hudCtx.font = '20px sans-serif';
+  if (boss && bd < 14) hudCtx.fillText(`${boss.kind.name}: ${Math.max(0, Math.round(boss.hp))} / ${boss.kind.hp}`, 16, 76);
+  const words = msgT > 0 ? msg.split(' ') : [];
+  let line = '', y = 120;
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (hudCtx.measureText(test).width > 480) { hudCtx.fillText(line, 16, y); line = w; y += 26; }
+    else line = test;
+  }
+  if (line) hudCtx.fillText(line, 16, y);
+  hudTex.needsUpdate = true;
+}
+
+// ============ Dinosaurs ============
+// Only the two front arms touch the ground. Each arm: shoulder (bicep), elbow (tricep), hand.
+const dinos = [];
+const DINO_KINDS = {
+  tri:    { name: 'Triceratops', scale: 1.0, speed: 1.1, hp: 40,   dmgMin: 2, dmgMax: 3, cool: 1.5, aggro: 9,  color: 0x6b6b4a, frill: 0x8c8c5e, style: 'frill' },
+  raptor: { name: 'Raptor',      scale: 0.75, speed: 2.0, hp: 24,  dmgMin: 2, dmgMax: 3, cool: 1.0, aggro: 10, color: 0x7a4a2a, frill: null,    style: 'raptor' },
+  trex:   { name: 'T-Rex',       scale: 1.8, speed: 1.5, hp: BOSS_HP, dmgMin: BOSS_DMG, dmgMax: BOSS_DMG, cool: 2.0, aggro: 14, color: 0x5a4a2e, frill: null, style: 'trex', boss: true },
+  spino:  { name: 'Spinosaurus', scale: 2.0, speed: 1.3, hp: BOSS_HP, dmgMin: BOSS_DMG, dmgMax: BOSS_DMG, cool: 2.0, aggro: 14, color: 0x3d5c4a, frill: null, style: 'spino', boss: true },
+};
+
+// Gait: [phase, shoulder angle, elbow angle]. Positive shoulder = forward.
+// Reach, bicep flex, push back, pull forward, drop, swing forward.
+const GAIT = [
+  [0.00, 0.45, 0.25],
+  [0.22, 0.10, 0.85],
+  [0.50, -0.45, 0.35],
+  [0.72, -0.15, 0.90],
+  [0.88, 0.30, 0.95],
+  [1.00, 0.45, 0.25],
+];
+function gaitSample(p) {
+  for (let i = 0; i < GAIT.length - 1; i++) {
+    const a = GAIT[i], b = GAIT[i + 1];
+    if (p >= a[0] && p <= b[0]) {
+      const t = (p - a[0]) / (b[0] - a[0]);
+      const s = t * t * (3 - 2 * t);
+      return [a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s];
+    }
+  }
+  return [GAIT[0][1], GAIT[0][2]];
+}
+
+function makeDino(kind) {
+  const g = new THREE.Group();
+  const skin = new THREE.MeshStandardMaterial({ color: kind.color, map: scalesTex, roughness: 0.8 });
+  const white = new THREE.MeshStandardMaterial({ color: 0xf5f0dc });
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0xffd21f, emissive: 0xff8800, emissiveIntensity: 0.4 });
+
+  // low horizontal body (no legs)
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.6, 22, 16), skin);
+  body.scale.set(2.0, 1.0, 1.0);
+  body.position.y = 1.2;
+  g.add(body);
+
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.22, 1.7, 12), skin);
+  tail.rotation.z = Math.PI / 2 + 0.1;
+  tail.position.set(-1.8, 1.05, 0);
+  g.add(tail);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.3, 1.0, 12), skin);
+  neck.position.set(1.5, 1.6, 0);
+  neck.rotation.z = -0.5;
+  g.add(neck);
+
+  const head = new THREE.Group();
+  head.position.set(2.05, 1.9, 0);
+  g.add(head);
+  const skullScale = kind.style === 'trex' ? 1.3 : 1.0;
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.36 * skullScale, 16, 12), skin);
+  skull.scale.set(1.5, 0.85, 1.0);
+  head.add(skull);
+
+  if (kind.style === 'spino') {
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.16, 0.26), skin);
+    snout.position.set(0.7, -0.05, 0);
+    head.add(snout);
+    for (let i = 0; i < 8; i++) {
+      const sp = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.35, 0.02),
+        new THREE.MeshStandardMaterial({ color: 0xc9a46a }));
+      sp.position.set(-0.8 + i * 0.22, 1.2, 0);
+      g.add(sp);
+    }
+  } else {
+    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.2, 0.32), skin);
+    snout.position.set(0.45, -0.05, 0);
+    head.add(snout);
+  }
+
+  const toothScale = kind.style === 'trex' ? 1.8 : 1.0;
+  for (let i = 0; i < 4; i++) {
+    const t = new THREE.Mesh(new THREE.ConeGeometry(0.04 * toothScale, 0.12 * toothScale, 6), white);
+    t.position.set(0.25 + i * 0.1, -0.18, 0.12);
+    t.rotation.x = Math.PI;
+    head.add(t);
+    const t2 = t.clone(); t2.position.z = -0.12; head.add(t2);
+  }
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), eyeMat);
+    eye.position.set(0.25, 0.12, side * 0.22);
+    head.add(eye);
+  }
+
+  if (kind.frill) {
+    const frill = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.85, 0.12, 20, 1, false, -Math.PI / 2, Math.PI),
+      new THREE.MeshStandardMaterial({ color: kind.frill, roughness: 0.8, side: THREE.DoubleSide }));
+    frill.rotation.x = Math.PI / 2;
+    frill.rotation.z = Math.PI / 2;
+    frill.position.set(-0.05, 1.7, 0);
+    head.add(frill);
+    const hornMat = new THREE.MeshStandardMaterial({ color: 0xe8e2c8 });
+    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.5, 8), hornMat);
+    horn.position.set(0.9, 0.1, 0); horn.rotation.z = -1.2; head.add(horn);
+    const h2 = horn.clone(); h2.position.z = 0.2; h2.rotation.z = -1.0; h2.rotation.y = 0.2; head.add(h2);
+    const h3 = horn.clone(); h3.position.z = -0.2; h3.rotation.z = -1.0; h3.rotation.y = -0.2; head.add(h3);
+  }
+
+  // Front arms: shoulder pivot -> elbow pivot -> hand
+  const arms = [];
+  for (const side of [-1, 1]) {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(0.9, 1.2, side * 0.5);
+    g.add(shoulder);
+    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.1, 0.55, 10), skin);
+    upper.position.y = -0.275;
+    shoulder.add(upper);
+    const elbow = new THREE.Group();
+    elbow.position.y = -0.55;
+    shoulder.add(elbow);
+    const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.08, 0.55, 10), skin);
+    fore.position.y = -0.275;
+    elbow.add(fore);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), skin);
+    hand.scale.set(1, 0.6, 1.2);
+    hand.position.y = -0.58;
+    elbow.add(hand);
+    if (kind.style !== 'frill') {
+      for (let c = -1; c <= 1; c += 2) {
+        const claw = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.14, 6), white);
+        claw.position.set(0.1, -0.7, c * 0.07);
+        claw.rotation.z = -Math.PI / 2;
+        elbow.add(claw);
+      }
+    }
+    arms.push({ shoulder, elbow });
+  }
+
+  return {
+    group: g, arms, kind, hp: kind.hp, isBoss: !!kind.boss,
+    dir: Math.random() * Math.PI * 2, t: Math.random() * 5, phase: Math.random(),
+    cool: 0, hitCool: 0, dead: false, deadT: 0,
+  };
+}
+
+function spawnDino(kind) {
+  const d = makeDino(kind);
+  const a = Math.random() * Math.PI * 2;
+  const r = SAFE_R + 4 + Math.random() * (FIELD_R - SAFE_R - 8);
+  d.group.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+  d.group.scale.setScalar(kind.scale);
+  d.group.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  scene.add(d.group);
+  dinos.push(d);
+  return d;
+}
+function removeDino(d) {
+  scene.remove(d.group);
+  dinos.splice(dinos.indexOf(d), 1);
+  if (d.isBoss) setTimeout(() => spawnDino(d.kind), 90000);
+  else setTimeout(() => spawnDino(pickWeakKind()), 8000);
+}
+function pickWeakKind() { return Math.random() < 0.5 ? DINO_KINDS.tri : DINO_KINDS.raptor; }
+
+for (let i = 0; i < 5; i++) spawnDino(pickWeakKind());
+spawnDino(DINO_KINDS.trex);
+spawnDino(DINO_KINDS.spino);
+
+function killDino(d) {
+  d.dead = true; d.deadT = 0; d.cool = 0;
+  flashMsg(d.isBoss ? d.kind.name + ' fell! Squeeze it to eat and claim the bones.' : 'A dino fell! Squeeze it to eat.', 3);
+}
+function eat(d) {
+  if (d.isBoss) {
+    player.bones += BOSS_BONES_SOLO;
+    flashMsg('+' + BOSS_BONES_SOLO + ' bones! You beat the ' + d.kind.name + '.', 3);
+  } else {
+    player.bones += WEAK_BONES;
+    flashMsg('+' + WEAK_BONES + ' bones.', 2);
+  }
+  player.hp = Math.min(player.maxHp, player.hp + 4);
+  removeDino(d);
+}
+
+function inSafe(pos) { return Math.hypot(pos.x, pos.z) < SAFE_R; }
+function hurtPlayer(n) {
+  if (inSafe(rig.position)) return;   // safe zone
+  player.hp -= n;
+  hurtFlash = 0.3;
+  if (player.hp <= 0) {
+    player.hp = player.maxHp;
+    rig.position.copy(SPAWN);
+    flashMsg('You were knocked out. Back to the corn.', 3);
+  }
+}
+function rollDamage(kind) {
+  return kind.dmgMin + Math.floor(Math.random() * (kind.dmgMax - kind.dmgMin + 1));
+}
+
+// ============ Interaction ============
+function onSelect(c) {
+  const p = c.getWorldPosition(tmpA);
+  const near = (obj, r) => obj.getWorldPosition(tmpB).distanceTo(p) < r;
+
+  if (near(rulebookStand, 0.6)) {
+    rulesOpen = !rulesOpen;
+    rulePanel.visible = rulesOpen;
+    flashMsg(rulesOpen ? 'Rulebook open.' : 'Rulebook closed.', 1.5);
+    return;
+  }
+  for (const s of swatches) {
+    if (s.getWorldPosition(tmpB).distanceTo(p) < 0.25) { setColor(s.userData.color); return; }
+  }
+  if (near(upgradeBox, 0.6)) {
+    if (player.bones >= UPGRADE_COST) {
+      player.bones -= UPGRADE_COST;
+      player.maxHp += UPGRADE_HP;
+      player.hp = player.maxHp;
+      flashMsg('Upgraded! Max HP is now ' + player.maxHp + '.', 3);
+    } else {
+      flashMsg('Upgrades cost ' + UPGRADE_COST + ' bones.', 2);
+    }
+    return;
+  }
+  if (near(giftBox, 0.6)) { claimGift(); return; }
+  if (near(grinder, 1.2)) { throwBone(c); return; }
+
+  // left hand: grab a leg bone from your back
+  const backPos = camera.localToWorld(tmpB.set(0, -0.25, 0.35));
+  if (c.userData.handedness === 'left' && !c.userData.weapon.isLeg && backBones > 0 && backPos.distanceTo(p) < 0.35) {
+    backBones--;
+    legBonesOnBack[backBones].visible = false;
+    equip(c, 5, makeBone(0.5, true), true);
+    flashMsg('You grabbed a leg bone. Squeeze the grip to put it back on your back.', 3);
+    return;
+  }
+
+  // eat a fallen dino
+  let best = null, bd = 1.5;
+  for (const d of dinos) {
+    if (!d.dead) continue;
+    const cp = d.group.getWorldPosition(tmpB); cp.y += 0.5;
+    const dd = cp.distanceTo(p);
+    if (dd < bd) { bd = dd; best = d; }
+  }
+  if (best) { eat(best); return; }
+
+  // otherwise throw one of your bones
+  throwBone(c);
+}
+
+function tryPunch(c, vel) {
+  if (vel.length() < 1.0) return;
+  const hp = c.getWorldPosition(tmpA);
+  for (const d of dinos) {
+    if (d.dead || d.hitCool > 0) continue;
+    const center = d.group.getWorldPosition(tmpB);
+    center.y += 0.8 * d.kind.scale;
+    if (center.distanceTo(hp) < 1.0 * d.kind.scale + 0.1) {
+      d.hp -= c.userData.weapon.damage;
+      d.hitCool = 0.35;
+      flashMsg('Hit!', 0.6);
+      if (d.hp <= 0) killDino(d);
+    }
+  }
+}
+
+// ============ Update ============
+const clock = new THREE.Clock();
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+
+function updateInput(dt) {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const src of session.inputSources) {
+    if (!src.gamepad) continue;
+    const ax = src.gamepad.axes;
+    if (src.handedness === 'left') {
+      camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+      right.crossVectors(fwd, up);
+      const speed = 2.2;
+      rig.position.addScaledVector(fwd, -(ax[3] || 0) * speed * dt);
+      rig.position.addScaledVector(right, (ax[2] || 0) * speed * dt);
+    } else if (src.handedness === 'right') {
+      rig.rotation.y -= (ax[2] || 0) * 1.6 * dt;
+    }
+  }
+  const d = Math.hypot(rig.position.x, rig.position.z);
+  if (d > FIELD_R - 1) { rig.position.x *= (FIELD_R - 1) / d; rig.position.z *= (FIELD_R - 1) / d; }
+}
+
+function updateDinos(dt) {
+  const playerPos = tmpC.copy(rig.position); playerPos.y = 0;
+  for (const d of [...dinos]) {
+    if (d.dead) {
+      d.deadT += dt;
+      d.group.rotation.z = Math.min(Math.PI / 2, d.deadT * 3);
+      if (d.deadT > 25) removeDino(d);
+      continue;
+    }
+    d.t += dt; d.cool -= dt; d.hitCool -= dt;
+
+    const toP = new THREE.Vector3().subVectors(playerPos, d.group.position); toP.y = 0;
+    const dist = toP.length();
+    let speed = d.kind.speed;
+    const playerOutside = !inSafe(playerPos);
+    if (playerOutside && dist < d.kind.aggro) {
+      d.dir = Math.atan2(toP.z, toP.x);
+      if (dist < 2.0 * d.kind.scale + 0.6) {
+        speed = 0;
+        if (d.cool <= 0) { hurtPlayer(rollDamage(d.kind)); d.cool = d.kind.cool; }
+      }
+    } else if (d.t > 2) {
+      d.dir += (Math.random() - 0.5) * 2;
+      d.t = 0;
+    }
+
+    d.group.position.x += Math.cos(d.dir) * speed * dt;
+    d.group.position.z += Math.sin(d.dir) * speed * dt;
+
+    // keep out of the safe zone, and stay inside the field
+    const r = Math.hypot(d.group.position.x, d.group.position.z);
+    if (r < SAFE_R + 1.5) {
+      d.dir = Math.atan2(d.group.position.z, d.group.position.x);
+      d.group.position.x = Math.cos(d.dir) * (SAFE_R + 1.5);
+      d.group.position.z = Math.sin(d.dir) * (SAFE_R + 1.5);
+    }
+    if (r > FIELD_R - 2) {
+      d.dir = Math.atan2(-d.group.position.z, -d.group.position.x);
+      d.group.position.x *= (FIELD_R - 2) / r;
+      d.group.position.z *= (FIELD_R - 2) / r;
+    }
+    d.group.rotation.y = -d.dir;
+
+    // gait: only moving dinos cycle their arms
+    if (speed > 0) d.phase = (d.phase + speed * dt * 0.8) % 1;
+    for (let i = 0; i < 2; i++) {
+      const [sh, el] = gaitSample((d.phase + i * 0.5) % 1);
+      d.arms[i].shoulder.rotation.z = speed > 0 ? sh : 0.2;
+      d.arms[i].elbow.rotation.z = speed > 0 ? el : 0.4;
+    }
+  }
+}
+
+function update(dt) {
+  updateInput(dt);
+  updateDinos(dt);
+  updateThrown(dt);
+  updateMouth(dt);
+
+  for (const c of ctrls) {
+    const p = c.getWorldPosition(tmpA);
+    const vel = tmpB.copy(p).sub(c.userData.prev).divideScalar(Math.max(dt, 0.001));
+    c.userData.vel.copy(vel);
+    c.userData.prev.copy(p);
+    tryPunch(c, vel);
+  }
+
+  if (msgT > 0) msgT -= dt;
+  if (hurtFlash > 0) {
+    hurtFlash -= dt;
+    scene.background.setRGB(BASE_BG.r * 0.6 + hurtFlash, BASE_BG.g * 0.6, BASE_BG.b * 0.6);
+  } else {
+    scene.background.copy(BASE_BG);
+  }
+  drawHud();
+}
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(0.05, clock.getDelta());
+  update(dt);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
